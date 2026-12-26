@@ -11,13 +11,13 @@
 
 | Check | Passed? | What I read |
 | --- | --- | --- |
-| 1. Git and GitHub | To confirm after I commit, tag and push in GitHub Desktop | |
+| 1. Git and GitHub | Passed | |
 | 2. The terminal | Passed | |
 | 3. Reading TypeScript | Passed with help | Needed hints on questions 1 and 3 |
 | 4. HTTP, JSON and APIs | Passed | First curl hit GitHub's rate limit with a 403; the second got 200 |
 | 5. SQL basics | Passed with help | Missed that GROUP BY gives one row per customer |
 | 6. Keeping secrets safe | Passed with help | Didn't know production secrets are set with a command (cf workers secrets), not a file |
-| 7. Working with Claude in a Claude project | Passed | Last item to confirm after the commit |
+| 7. Working with Claude in a Claude project | Passed | Checked in GitHub Desktop History: only commits I made |
 
 ## Reflection
 
