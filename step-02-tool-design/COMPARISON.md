@@ -50,3 +50,5 @@ The examples use a made-up request: "Called Sam at Blue Lantern Foods. They want
 The good version should be called correctly more often because it leaves less to guess: the name says what the tool does, the description says when to use it, and the fields say what is needed. These are predictions from the design. The bad version was not tried with a real model.
 
 ## In my own words
+
+I think the date change is the most dangerous. No error appears, a wrong day is saved, and the note looks fine, so the user trusts it and calls on the wrong day. The optional customer is also dangerous, because the note is saved but never shows up in list_notes later. The process rename is the least dangerous, because the tool is simply not used and the user sees that nothing was saved.
