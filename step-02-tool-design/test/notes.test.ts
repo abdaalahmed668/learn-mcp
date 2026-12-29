@@ -1,9 +1,13 @@
-import { exports } from "cloudflare:workers";
-import { expect, it } from "vitest";
+import { env, exports } from "cloudflare:workers";
+import { afterEach, expect, it, vi } from "vitest";
 
 // Every customer in this file is made up.
 
 const PROTOCOL_VERSION = "2026-07-28";
+
+afterEach(() => {
+	vi.restoreAllMocks();
+});
 
 type Reply = {
 	error?: { message: string };
@@ -100,21 +104,29 @@ it("saves a note without the optional fields and invents no date", async () => {
 	expect(created.data).not.toHaveProperty("contact_name");
 });
 
-it("refuses bad input and saves nothing", async () => {
+it("refuses bad input, says how to fix it and saves nothing", async () => {
 	const customer = "Refused Goods";
-	const badInputs = [
-		{ customer, text: "Impossible date", follow_up_date: "2027-02-30" },
-		{ customer, text: "Not a date", follow_up_date: "Friday" },
-		{ customer, text: "x".repeat(501) },
-		{ customer, text: "   " },
-		{ customer },
-		{ text: "No customer" },
+	const text = "Some text";
+	const badInputs: [input: Record<string, unknown>, message: string][] = [
+		[{ customer, text, follow_up_date: "2027-02-30" }, "must be a real date written as YYYY-MM-DD"],
+		[{ customer, text, follow_up_date: "Friday" }, "must be a real date written as YYYY-MM-DD"],
+		[{ customer, text: "x".repeat(501) }, "split it into two notes"],
+		[{ customer, text: "   " }, "text is required"],
+		[{ customer }, "text is required"],
+		[{ text }, "Ask the user which company"],
+		[{ customer: "", text }, "Ask the user which company"],
+		[{ customer, text, contact_name: "" }, "Leave it out if no person was named"],
+		[{ customer, text, followup_date: "2027-01-01" }, "Unknown field: followup_date."],
 	];
-	for (const input of badInputs) {
-		expect((await callTool("create_note", input)).failed, JSON.stringify(input)).toBe(true);
+	for (const [input, message] of badInputs) {
+		const reply = await callTool("create_note", input);
+		expect(reply.failed, JSON.stringify(input)).toBe(true);
+		expect(reply.text).toContain(message);
 	}
 	const list = await callTool("list_notes", { customer });
+	expect(list.failed).toBe(false);
 	expect(list.text).toContain("No notes found");
+	expect(list.text).toContain("Try a shorter part of the name");
 	expect(list.data).toEqual({ notes: [], total: 0 });
 });
 
@@ -153,7 +165,67 @@ it("deletes a note, and says so when a note does not exist", async () => {
 		const missing = await callTool(tool, { id });
 		expect(missing.failed).toBe(true);
 		expect(missing.text).toContain("Use list_notes");
+		expect(missing.text).toContain("in the last minute may not show yet");
 	}
+});
+
+it("explains a wrong ID, a wrong limit and an unknown field", async () => {
+	for (const tool of ["get_note", "delete_note"]) {
+		const wrongId = await callTool(tool, { id: "Refused Goods" });
+		expect(wrongId.failed).toBe(true);
+		expect(wrongId.text).toContain("id must be a note ID from list_notes, not a customer name");
+	}
+
+	const wrongLimit = await callTool("list_notes", { limit: 51 });
+	expect(wrongLimit.failed).toBe(true);
+	expect(wrongLimit.text).toContain("limit must be a whole number from 1 to 50");
+
+	const unknownField = await callTool("list_notes", { name: "Refused Goods" });
+	expect(unknownField.failed).toBe(true);
+	expect(unknownField.text).toContain("Unknown field: name.");
+});
+
+it("shows three notes of one customer apart, and deletes only the chosen one", async () => {
+	const customer = "Triple Oak Market";
+	for (const text of ["Asked for prices", "Late delivery", "New shop opens"]) {
+		await callTool("create_note", { customer, text });
+	}
+	const before = (await callTool("list_notes", { customer })).data as {
+		notes: { id: string; preview: string }[];
+	};
+	expect(new Set(before.notes.map((note) => note.id)).size).toBe(3);
+
+	const chosen = before.notes.find((note) => note.preview === "Late delivery");
+	expect((await callTool("delete_note", { id: chosen?.id })).failed).toBe(false);
+
+	const after = (await callTool("list_notes", { customer })).data as typeof before;
+	expect(after.notes.map((note) => note.preview).sort()).toEqual([
+		"Asked for prices",
+		"New shop opens",
+	]);
+});
+
+it("hides a storage failure's details and says what to do next", async () => {
+	const id = crypto.randomUUID();
+	const failure = new Error("secret internal detail");
+	vi.spyOn(env.NOTES, "get").mockRejectedValue(failure);
+	vi.spyOn(env.NOTES, "list").mockRejectedValue(failure);
+	vi.spyOn(env.NOTES, "put").mockRejectedValue(failure);
+	const log = vi.spyOn(console, "error").mockImplementation(() => {});
+
+	const calls: [tool: string, args: Record<string, unknown>, message: string][] = [
+		["list_notes", {}, "Try again in a moment"],
+		["get_note", { id }, "Try again in a moment"],
+		["delete_note", { id }, "Try again in a moment"],
+		["create_note", { customer: "Storm Cellar Foods", text: "Hello" }, "Check list_notes"],
+	];
+	for (const [tool, args, message] of calls) {
+		const reply = await callTool(tool, args);
+		expect(reply.failed, tool).toBe(true);
+		expect(reply.text).toContain(message);
+		expect(reply.text).not.toContain("secret");
+	}
+	expect(log).toHaveBeenCalledTimes(calls.length);
 });
 
 it("keeps 20 notes created at the same time apart", async () => {

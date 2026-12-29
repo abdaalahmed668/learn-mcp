@@ -1,38 +1,62 @@
 import { env } from "cloudflare:workers";
 import { z } from "zod";
 
+// Builds a tool's input schema. A field the tool doesn't know is refused, not
+// ignored: otherwise a misspelled follow_up_date would be lost without a word.
+export function strictInput<Shape extends z.ZodRawShape>(shape: Shape) {
+	const allowed = Object.keys(shape).join(", ");
+	return z.strictObject(shape, {
+		error: (issue) =>
+			issue.code === "unrecognized_keys"
+				? `Unknown field: ${issue.keys.join(", ")}. Nothing was done. Use only these fields: ${allowed}.`
+				: undefined,
+	});
+}
+
+const CUSTOMER_ERROR =
+	"customer is required, in 1 to 100 characters. Ask the user which company the note is about.";
+const TEXT_ERROR =
+	"text is required, in 1 to 500 characters. Shorten a longer text, or split it into two notes.";
+const CONTACT_ERROR =
+	"contact_name must have 1 to 100 characters. Leave it out if no person was named.";
+const DATE_ERROR =
+	"follow_up_date must be a real date written as YYYY-MM-DD, for example 2027-01-01. Leave it out if the user gave no day.";
+const ID_ERROR =
+	"id must be a note ID from list_notes, not a customer name. Use list_notes to find it.";
+
 // One schema gives both the input check and the TypeScript type.
-export const newNoteSchema = z.object({
+export const newNoteSchema = strictInput({
 	customer: z
-		.string()
+		.string(CUSTOMER_ERROR)
 		.trim()
-		.min(1)
-		.max(100)
+		.min(1, CUSTOMER_ERROR)
+		.max(100, CUSTOMER_ERROR)
 		.describe("The customer company the note is about, for example Karachi Foods"),
 	text: z
-		.string()
+		.string(TEXT_ERROR)
 		.trim()
-		.min(1)
-		.max(500)
+		.min(1, TEXT_ERROR)
+		.max(500, TEXT_ERROR)
 		.describe("The note itself: what happened or what the customer wants, in 500 characters or fewer"),
 	contact_name: z
-		.string()
+		.string(CONTACT_ERROR)
 		.trim()
-		.min(1)
-		.max(100)
+		.min(1, CONTACT_ERROR)
+		.max(100, CONTACT_ERROR)
 		.optional()
 		.describe("The person at the customer, for example Ali. Leave out if no person was named"),
 	follow_up_date: z.iso
-		.date()
+		.date(DATE_ERROR)
 		.optional()
 		.describe(
 			"The day to follow up, as YYYY-MM-DD, for example 2027-01-01. Work it out from the day the user names, such as Friday, and ask the user if today's date is unclear. Leave out if the user mentioned no day",
 		),
 });
 
-export const noteIdSchema = z
-	.uuid()
-	.describe("The note's ID, as returned by list_notes or create_note");
+// The input of get_note and delete_note: exactly one ID.
+export const noteIdInputSchema = strictInput({
+	id: z.uuid(ID_ERROR).describe("The note's ID, as returned by list_notes or create_note"),
+});
 
 // What create_note and get_note return as data.
 export const noteSchema = z.object({

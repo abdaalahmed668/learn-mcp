@@ -1,6 +1,11 @@
 import type { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
-import { findNotes, formatDay, noteListItemSchema } from "../notes.ts";
+import { withStorageErrors } from "../errors.ts";
+import { findNotes, formatDay, noteListItemSchema, strictInput } from "../notes.ts";
+
+const CUSTOMER_ERROR =
+	"customer must have 1 to 100 characters. Leave it out to list notes for all customers.";
+const LIMIT_ERROR = "limit must be a whole number from 1 to 50. Leave it out to get up to 20 notes.";
 
 export function registerListNotes(server: McpServer): void {
 	server.registerTool(
@@ -9,21 +14,21 @@ export function registerListNotes(server: McpServer): void {
 			title: "List customer notes",
 			description:
 				"List saved customer notes, newest first, with each note's ID, customer, dates and the start of its text. Use this when the user asks what notes there are, or to find a note's ID. It does not search inside the text. For one full note, use get_note.",
-			inputSchema: z.object({
+			inputSchema: strictInput({
 				customer: z
-					.string()
+					.string(CUSTOMER_ERROR)
 					.trim()
-					.min(1)
-					.max(100)
+					.min(1, CUSTOMER_ERROR)
+					.max(100, CUSTOMER_ERROR)
 					.optional()
 					.describe(
 						"Show only customers whose name contains this, for example Karachi. Leave out for all customers",
 					),
 				limit: z
-					.number()
-					.int()
-					.min(1)
-					.max(50)
+					.number(LIMIT_ERROR)
+					.int(LIMIT_ERROR)
+					.min(1, LIMIT_ERROR)
+					.max(50, LIMIT_ERROR)
 					.default(20)
 					.describe("The most notes to return, from 1 to 50"),
 			}),
@@ -41,23 +46,31 @@ export function registerListNotes(server: McpServer): void {
 				openWorldHint: false,
 			},
 		},
-		async ({ customer, limit }) => {
-			const { notes, total } = await findNotes(customer, limit);
-			if (total === 0) {
-				const text = customer
-					? `No notes found for a customer matching "${customer}".`
-					: "There are no notes yet.";
-				return { content: [{ type: "text", text }], structuredContent: { notes, total } };
-			}
+		({ customer, limit }) =>
+			withStorageErrors(
+				"The notes storage did not answer, so the notes could not be listed. Try again in a moment.",
+				async () => {
+					const { notes, total } = await findNotes(customer, limit);
+					if (total === 0) {
+						// An empty list is a normal answer, so this is not an error.
+						const text = customer
+							? `No notes found for a customer matching "${customer}". Try a shorter part of the name, or leave customer out to see all notes. A note saved in the last minute may not show yet.`
+							: "There are no notes yet. A note saved in the last minute may not show yet.";
+						return { content: [{ type: "text", text }], structuredContent: { notes, total } };
+					}
 
-			const lines = notes.map((note) => {
-				const followUp = note.follow_up_date
-					? ` | follow up ${formatDay(note.follow_up_date)}`
-					: "";
-				return `- ${note.customer} | created ${note.created_at}${followUp} | ID ${note.id}\n  ${note.preview}`;
-			});
-			const text = [`Showing ${notes.length} of ${total} notes, newest first.`, ...lines].join("\n");
-			return { content: [{ type: "text", text }], structuredContent: { notes, total } };
-		},
+					const lines = notes.map((note) => {
+						const followUp = note.follow_up_date
+							? ` | follow up ${formatDay(note.follow_up_date)}`
+							: "";
+						return `- ${note.customer} | created ${note.created_at}${followUp} | ID ${note.id}\n  ${note.preview}`;
+					});
+					const text = [
+						`Showing ${notes.length} of ${total} notes, newest first.`,
+						...lines,
+					].join("\n");
+					return { content: [{ type: "text", text }], structuredContent: { notes, total } };
+				},
+			),
 	);
 }
