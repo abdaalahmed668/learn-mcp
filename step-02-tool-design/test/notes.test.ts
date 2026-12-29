@@ -1,5 +1,5 @@
 import { env, exports } from "cloudflare:workers";
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, expect, it, vi } from "vitest";
 
 // Every customer in this file is made up.
 
@@ -65,6 +65,13 @@ function idFrom(text: string): string {
 	if (!id) throw new Error(`No note ID in: ${text}`);
 	return id;
 }
+
+// The first request also loads the whole server, which can take about 5 seconds.
+// Do that here with its own limit, so each test keeps the normal 5-second limit.
+beforeAll(async () => {
+	const { result } = await send("tools/list", {});
+	expect(result?.tools).toBeDefined();
+}, 30_000);
 
 it("creates a note and reads it back in full", async () => {
 	const created = await callTool("create_note", {
