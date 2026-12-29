@@ -34,15 +34,29 @@ export const noteIdSchema = z
 	.uuid()
 	.describe("The note's ID, as returned by list_notes or create_note");
 
-export type NewNote = z.infer<typeof newNoteSchema>;
-export type Note = NewNote & { id: string; created_at: string };
+// What create_note and get_note return as data.
+export const noteSchema = z.object({
+	id: z.string().describe("The note's ID"),
+	customer: z.string().describe("The customer company the note is about"),
+	text: z.string().describe("The full note, as the user wrote it"),
+	contact_name: z.string().optional().describe("The person at the customer, if one was named"),
+	follow_up_date: z.string().optional().describe("The day to follow up, as YYYY-MM-DD, if set"),
+	created_at: z.string().describe("When the note was saved, in UTC, in ISO 8601 format"),
+});
 
-// What list_notes shows. KV returns this metadata with the list of keys, so
-// listing does not need one extra read for each note. KV allows 1,024 bytes of
-// metadata for each key, so it holds only the start of the text.
-export type NoteSummary = Pick<Note, "customer" | "follow_up_date" | "created_at"> & {
-	preview: string;
-};
+// One entry in the result of list_notes.
+export const noteListItemSchema = noteSchema
+	.pick({ id: true, customer: true, follow_up_date: true, created_at: true })
+	.extend({ preview: z.string().describe("The start of the note's text") });
+
+export type NewNote = z.infer<typeof newNoteSchema>;
+export type Note = z.infer<typeof noteSchema>;
+export type NoteListItem = z.infer<typeof noteListItemSchema>;
+
+// KV returns this metadata with the list of keys, so listing does not need one
+// extra read for each note. KV allows 1,024 bytes of metadata for each key, so
+// it holds only the start of the text.
+type NoteSummary = Omit<NoteListItem, "id">;
 
 const PREFIX = "note:";
 const PREVIEW_LENGTH = 100;
@@ -78,8 +92,8 @@ export function removeNote(id: string): Promise<void> {
 export async function findNotes(
 	customer: string | undefined,
 	limit: number,
-): Promise<{ notes: (NoteSummary & { id: string })[]; total: number }> {
-	const found: (NoteSummary & { id: string })[] = [];
+): Promise<{ notes: NoteListItem[]; total: number }> {
+	const found: NoteListItem[] = [];
 	const wanted = customer?.toLowerCase();
 	let cursor: string | undefined;
 

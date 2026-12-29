@@ -1,6 +1,6 @@
 import type { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
-import { noteIdSchema, readNote, removeNote } from "../notes.ts";
+import { noteIdSchema, noteSchema, readNote, removeNote } from "../notes.ts";
 
 export function registerDeleteNote(server: McpServer): void {
 	server.registerTool(
@@ -10,6 +10,13 @@ export function registerDeleteNote(server: McpServer): void {
 			description:
 				"Permanently delete one customer note, by its ID. This cannot be undone. Use this only when the user asks to delete or remove a note. If you don't have the ID, use list_notes to find it.",
 			inputSchema: z.object({ id: noteIdSchema }),
+			outputSchema: noteSchema.pick({ id: true, customer: true }),
+			annotations: {
+				readOnlyHint: false,
+				destructiveHint: true,
+				idempotentHint: true,
+				openWorldHint: false,
+			},
 		},
 		async ({ id }) => {
 			// KV reports success even for a key that doesn't exist, so look first.
@@ -29,6 +36,7 @@ export function registerDeleteNote(server: McpServer): void {
 			await removeNote(id);
 			return {
 				content: [{ type: "text", text: `Deleted the note for ${note.customer} (ID ${id}).` }],
+				structuredContent: { id, customer: note.customer },
 			};
 		},
 	);

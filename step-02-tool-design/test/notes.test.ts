@@ -7,12 +7,17 @@ const PROTOCOL_VERSION = "2026-07-28";
 
 type Reply = {
 	error?: { message: string };
-	result?: { isError?: boolean; content: { type: string; text: string }[] };
+	result?: {
+		isError?: boolean;
+		content?: { type: string; text: string }[];
+		structuredContent?: Record<string, unknown>;
+		tools?: { name: string; annotations?: unknown; outputSchema?: unknown }[];
+	};
 };
 
-// Calls one tool over HTTP, the way a client would.
+// Sends one MCP request over HTTP, the way a client would.
 // There is no session: every request says which protocol version it uses.
-async function callTool(name: string, args: Record<string, unknown>) {
+async function send(method: string, params: Record<string, unknown>, toolName?: string) {
 	const response = await exports.default.fetch("http://localhost/mcp", {
 		method: "POST",
 		headers: {
@@ -21,16 +26,15 @@ async function callTool(name: string, args: Record<string, unknown>) {
 			"Content-Type": "application/json",
 			Accept: "application/json, text/event-stream",
 			"MCP-Protocol-Version": PROTOCOL_VERSION,
-			"Mcp-Method": "tools/call",
-			"Mcp-Name": name,
+			"Mcp-Method": method,
+			...(toolName ? { "Mcp-Name": toolName } : {}),
 		},
 		body: JSON.stringify({
 			jsonrpc: "2.0",
 			id: 1,
-			method: "tools/call",
+			method,
 			params: {
-				name,
-				arguments: args,
+				...params,
 				_meta: {
 					"io.modelcontextprotocol/protocolVersion": PROTOCOL_VERSION,
 					"io.modelcontextprotocol/clientInfo": { name: "notes-test", version: "1.0.0" },
@@ -39,11 +43,16 @@ async function callTool(name: string, args: Record<string, unknown>) {
 			},
 		}),
 	});
-	const reply = (await response.json()) as Reply;
+	return (await response.json()) as Reply;
+}
+
+async function callTool(name: string, args: Record<string, unknown>) {
+	const reply = await send("tools/call", { name, arguments: args }, name);
 	return {
 		// Bad input can come back as a protocol error or as a tool error.
 		failed: reply.error !== undefined || reply.result?.isError === true,
-		text: reply.result?.content[0]?.text ?? reply.error?.message ?? "",
+		text: reply.result?.content?.[0]?.text ?? reply.error?.message ?? "",
+		data: reply.result?.structuredContent,
 	};
 }
 
@@ -68,6 +77,16 @@ it("creates a note and reads it back in full", async () => {
 	expect(note.text).toContain("Customer: Blue Lantern Foods");
 	expect(note.text).toContain("Contact: Sam");
 	expect(note.text).toContain("Note: Wants a price list.");
+
+	expect(created.data).toEqual({
+		id: idFrom(created.text),
+		created_at: expect.any(String),
+		customer: "Blue Lantern Foods",
+		text: "Wants a price list.",
+		contact_name: "Sam",
+		follow_up_date: "2027-01-01",
+	});
+	expect(note.data).toEqual(created.data);
 });
 
 it("saves a note without the optional fields and invents no date", async () => {
@@ -77,6 +96,8 @@ it("saves a note without the optional fields and invents no date", async () => {
 	});
 	expect(created.failed).toBe(false);
 	expect(created.text).toContain("no date set");
+	expect(created.data).not.toHaveProperty("follow_up_date");
+	expect(created.data).not.toHaveProperty("contact_name");
 });
 
 it("refuses bad input and saves nothing", async () => {
@@ -92,7 +113,9 @@ it("refuses bad input and saves nothing", async () => {
 	for (const input of badInputs) {
 		expect((await callTool("create_note", input)).failed, JSON.stringify(input)).toBe(true);
 	}
-	expect((await callTool("list_notes", { customer })).text).toContain("No notes found");
+	const list = await callTool("list_notes", { customer });
+	expect(list.text).toContain("No notes found");
+	expect(list.data).toEqual({ notes: [], total: 0 });
 });
 
 it("lists notes newest first, filters by customer and respects the limit", async () => {
@@ -109,6 +132,10 @@ it("lists notes newest first, filters by customer and respects the limit", async
 	expect(list.text.indexOf("Third visit")).toBeLessThan(list.text.indexOf("Second visit"));
 	expect(list.text).not.toContain("First visit");
 	expect(list.text).not.toContain("Another Shop");
+	expect(list.data).toMatchObject({
+		total: 3,
+		notes: [{ preview: "Third visit" }, { preview: "Second visit" }],
+	});
 });
 
 it("deletes a note, and says so when a note does not exist", async () => {
@@ -118,7 +145,9 @@ it("deletes a note, and says so when a note does not exist", async () => {
 	});
 	const id = idFrom(created.text);
 
-	expect((await callTool("delete_note", { id })).failed).toBe(false);
+	const deleted = await callTool("delete_note", { id });
+	expect(deleted.failed).toBe(false);
+	expect(deleted.data).toEqual({ id, customer: "Silver Fern Supplies" });
 
 	for (const tool of ["get_note", "delete_note"]) {
 		const missing = await callTool(tool, { id });
@@ -144,4 +173,34 @@ it("keeps 20 notes created at the same time apart", async () => {
 		expect(note.text).toContain(`Customer: Crowd Customer ${numbers[i]}\n`);
 		expect(note.text).toContain(`Note: Message ${numbers[i]}.`);
 	});
+});
+
+it("tells clients which tools read, add and delete", async () => {
+	const { result } = await send("tools/list", {});
+	const tools = result?.tools ?? [];
+	const hints = Object.fromEntries(tools.map((tool) => [tool.name, tool.annotations]));
+
+	const readOnly = {
+		readOnlyHint: true,
+		destructiveHint: false,
+		idempotentHint: true,
+		openWorldHint: false,
+	};
+	expect(hints).toEqual({
+		list_notes: readOnly,
+		get_note: readOnly,
+		create_note: {
+			readOnlyHint: false,
+			destructiveHint: false,
+			idempotentHint: false,
+			openWorldHint: false,
+		},
+		delete_note: {
+			readOnlyHint: false,
+			destructiveHint: true,
+			idempotentHint: true,
+			openWorldHint: false,
+		},
+	});
+	for (const tool of tools) expect(tool.outputSchema, tool.name).toBeDefined();
 });

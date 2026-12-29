@@ -1,6 +1,6 @@
 import type { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
-import { findNotes, formatDay } from "../notes.ts";
+import { findNotes, formatDay, noteListItemSchema } from "../notes.ts";
 
 export function registerListNotes(server: McpServer): void {
 	server.registerTool(
@@ -27,6 +27,19 @@ export function registerListNotes(server: McpServer): void {
 					.default(20)
 					.describe("The most notes to return, from 1 to 50"),
 			}),
+			outputSchema: z.object({
+				notes: z.array(noteListItemSchema).describe("The notes, newest first"),
+				total: z
+					.number()
+					.int()
+					.describe("How many notes matched, which can be more than were returned"),
+			}),
+			annotations: {
+				readOnlyHint: true,
+				destructiveHint: false,
+				idempotentHint: true,
+				openWorldHint: false,
+			},
 		},
 		async ({ customer, limit }) => {
 			const { notes, total } = await findNotes(customer, limit);
@@ -34,7 +47,7 @@ export function registerListNotes(server: McpServer): void {
 				const text = customer
 					? `No notes found for a customer matching "${customer}".`
 					: "There are no notes yet.";
-				return { content: [{ type: "text", text }] };
+				return { content: [{ type: "text", text }], structuredContent: { notes, total } };
 			}
 
 			const lines = notes.map((note) => {
@@ -44,7 +57,7 @@ export function registerListNotes(server: McpServer): void {
 				return `- ${note.customer} | created ${note.created_at}${followUp} | ID ${note.id}\n  ${note.preview}`;
 			});
 			const text = [`Showing ${notes.length} of ${total} notes, newest first.`, ...lines].join("\n");
-			return { content: [{ type: "text", text }] };
+			return { content: [{ type: "text", text }], structuredContent: { notes, total } };
 		},
 	);
 }
