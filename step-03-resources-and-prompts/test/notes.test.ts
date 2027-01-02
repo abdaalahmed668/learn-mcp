@@ -283,3 +283,131 @@ it("tells clients which tools read, add and delete", async () => {
 	});
 	for (const tool of tools) expect(tool.outputSchema, tool.name).toBeDefined();
 });
+
+it("saves a tag in one clean form and shows it in every tool", async () => {
+	const customer = "Amber Harbour Foods";
+	const created = await callTool("create_note", {
+		customer,
+		text: "The truck came two days late.",
+		tag: "  Late Delivery ",
+	});
+	expect(created.failed).toBe(false);
+	expect(created.text).toContain("Tag: late-delivery");
+	expect(created.data).toMatchObject({ tag: "late-delivery" });
+
+	const note = await callTool("get_note", { id: idFrom(created.text) });
+	expect(note.text).toContain("Tag: late-delivery");
+	expect(note.data).toEqual(created.data);
+
+	const list = await callTool("list_notes", { customer });
+	expect(list.text).toContain(`${customer} | tag late-delivery`);
+	expect(list.data).toMatchObject({ total: 1, notes: [{ tag: "late-delivery" }] });
+
+	const untagged = await callTool("create_note", { customer: "Plain Label Shop", text: "No tag" });
+	expect(untagged.text).not.toContain("Tag:");
+	expect(untagged.data).not.toHaveProperty("tag");
+});
+
+it("filters by the whole tag, alone or together with a customer", async () => {
+	for (const customer of ["Maple Gate Stores", "River Stone Traders"]) {
+		await callTool("create_note", { customer, text: "Late again", tag: "late-delivery-x" });
+	}
+	await callTool("create_note", { customer: "Maple Gate Stores", text: "Other", tag: "other-x" });
+
+	const byTag = await callTool("list_notes", { tag: "late-delivery-x" });
+	expect(byTag.data).toMatchObject({ total: 2 });
+
+	const both = await callTool("list_notes", { tag: "late-delivery-x", customer: "maple" });
+	expect(both.data).toMatchObject({
+		total: 1,
+		notes: [{ customer: "Maple Gate Stores", tag: "late-delivery-x" }],
+	});
+
+	const partOfTag = await callTool("list_notes", { tag: "delivery-x" });
+	expect(partOfTag.failed).toBe(false);
+	expect(partOfTag.data).toEqual({ notes: [], total: 0 });
+	expect(partOfTag.text).toContain('No notes found with the tag "delivery-x". Leave tag out');
+
+	const noMatch = await callTool("list_notes", { tag: "other-x", customer: "River Stone" });
+	expect(noMatch.data).toEqual({ notes: [], total: 0 });
+	expect(noMatch.text).toContain(
+		'with the tag "other-x" for a customer matching "River Stone". Leave tag out',
+	);
+});
+
+it("still lists and reads a note saved before tags existed", async () => {
+	const id = crypto.randomUUID();
+	const customer = "Old Ledger Company";
+	const text = "Saved before tags";
+	const created_at = "2026-12-29T10:00:00.000Z";
+	await env.NOTES.put(`note:${id}`, JSON.stringify({ id, customer, text, created_at }), {
+		metadata: { customer, created_at, preview: text },
+	});
+
+	const list = await callTool("list_notes", { customer });
+	expect(list.failed).toBe(false);
+	expect(list.data).toEqual({ notes: [{ id, customer, created_at, preview: text }], total: 1 });
+
+	const note = await callTool("get_note", { id });
+	expect(note.failed).toBe(false);
+	expect(note.data).toEqual({ id, customer, text, created_at });
+
+	const filtered = await callTool("list_notes", { customer, tag: "before-tags" });
+	expect(filtered.data).toEqual({ notes: [], total: 0 });
+});
+
+it("refuses an empty or too long tag in both tools and saves nothing", async () => {
+	const customer = "Tag Length Goods";
+	for (const tag of ["", "x".repeat(31)]) {
+		const created = await callTool("create_note", { customer, text: "Some text", tag });
+		expect(created.failed, tag).toBe(true);
+		expect(created.text).toContain("tag must be one short label of 1 to 30 characters");
+
+		const listed = await callTool("list_notes", { tag });
+		expect(listed.failed, tag).toBe(true);
+		expect(listed.text).toContain("tag must be one label of 1 to 30 characters");
+	}
+	const list = await callTool("list_notes", { customer });
+	expect(list.data).toEqual({ notes: [], total: 0 });
+});
+
+it("cleans the tag filter the same way as a saved tag", async () => {
+	await callTool("create_note", {
+		customer: "Green Kettle Cafe",
+		text: "Wants new prices",
+		tag: "price-request",
+	});
+	const list = await callTool("list_notes", { tag: "  Price   Request " });
+	expect(list.failed).toBe(false);
+	expect(list.data).toMatchObject({
+		total: 1,
+		notes: [{ customer: "Green Kettle Cafe", tag: "price-request" }],
+	});
+});
+
+it("refuses a tag with other characters and saves nothing", async () => {
+	const customer = "Tag Letters Goods";
+	for (const tag of ["Wants a price list, soon!", "late_delivery", "دیر"]) {
+		const created = await callTool("create_note", { customer, text: "Some text", tag });
+		expect(created.failed, tag).toBe(true);
+		expect(created.text).toContain("only the letters a to z, digits and hyphens");
+		expect(created.text).toContain("Nothing was saved");
+	}
+	const list = await callTool("list_notes", { customer });
+	expect(list.data).toEqual({ notes: [], total: 0 });
+});
+
+it("keeps the longest list summary within KV's 1,024 bytes of metadata", async () => {
+	// Each of these characters takes 3 bytes.
+	const created = await callTool("create_note", {
+		customer: "漢".repeat(100),
+		text: "漢".repeat(500),
+		tag: "s".repeat(30),
+		follow_up_date: "2027-01-01",
+	});
+	expect(created.failed).toBe(false);
+
+	const { metadata } = await env.NOTES.getWithMetadata(`note:${idFrom(created.text)}`);
+	expect(metadata).toMatchObject({ tag: "s".repeat(30), follow_up_date: "2027-01-01" });
+	expect(new TextEncoder().encode(JSON.stringify(metadata)).length).toBeLessThanOrEqual(1024);
+});

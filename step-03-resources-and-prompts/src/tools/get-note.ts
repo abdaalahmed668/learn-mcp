@@ -31,6 +31,7 @@ export function registerGetNote(server: McpServer): void {
 
 					const lines = [`Customer: ${note.customer}`];
 					if (note.contact_name) lines.push(`Contact: ${note.contact_name}`);
+					if (note.tag) lines.push(`Tag: ${note.tag}`);
 					if (note.follow_up_date) lines.push(`Follow up: ${formatDay(note.follow_up_date)}`);
 					lines.push(`Created: ${note.created_at}`, `ID: ${note.id}`, `Note: ${note.text}`);
 					return {

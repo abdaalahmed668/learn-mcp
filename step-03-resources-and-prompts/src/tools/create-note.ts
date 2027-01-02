@@ -27,6 +27,7 @@ export function registerCreateNote(server: McpServer): void {
 					const note = await saveNote(input);
 					const lines = [`Saved a note for ${note.customer}.`, `ID: ${note.id}`];
 					if (note.contact_name) lines.push(`Contact: ${note.contact_name}`);
+					if (note.tag) lines.push(`Tag: ${note.tag}`);
 					lines.push(
 						note.follow_up_date
 							? `Follow up: ${formatDay(note.follow_up_date)}`
