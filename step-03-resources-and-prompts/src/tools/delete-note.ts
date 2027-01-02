@@ -2,7 +2,7 @@ import type { McpServer } from "@modelcontextprotocol/server";
 import { toolError, withStorageErrors } from "../errors.ts";
 import { noteIdInputSchema, noteSchema, readNote, removeNote } from "../notes.ts";
 
-export function registerDeleteNote(server: McpServer): void {
+export function registerDeleteNote(server: McpServer, onNotesChanged: () => void): void {
 	server.registerTool(
 		"delete_note",
 		{
@@ -32,6 +32,7 @@ export function registerDeleteNote(server: McpServer): void {
 					}
 
 					await removeNote(id);
+					onNotesChanged();
 					return {
 						content: [{ type: "text", text: `Deleted the note for ${note.customer} (ID ${id}).` }],
 						structuredContent: { id, customer: note.customer },

@@ -1,5 +1,7 @@
+import { createExecutionContext } from "cloudflare:test";
 import { env, exports } from "cloudflare:workers";
 import { afterEach, beforeAll, expect, it, vi } from "vitest";
+import worker from "../src/index.ts";
 
 // Every customer in this file is made up.
 
@@ -10,19 +12,25 @@ afterEach(() => {
 });
 
 type Reply = {
-	error?: { message: string };
+	error?: { code: number; message: string };
 	result?: {
 		isError?: boolean;
 		content?: { type: string; text: string }[];
 		structuredContent?: Record<string, unknown>;
 		tools?: { name: string; annotations?: unknown; outputSchema?: unknown }[];
+		resources?: { uri: string; name: string; title?: string; description?: string }[];
+		resourceTemplates?: { uriTemplate: string }[];
+		contents?: { uri: string; mimeType?: string; text: string }[];
+		cacheScope?: string;
+		ttlMs?: number;
 	};
 };
 
 // Sends one MCP request over HTTP, the way a client would.
 // There is no session: every request says which protocol version it uses.
-async function send(method: string, params: Record<string, unknown>, toolName?: string) {
-	const response = await exports.default.fetch("http://localhost/mcp", {
+// targetName is the tool's name, or the address of the resource to read.
+async function post(method: string, params: Record<string, unknown>, targetName?: string) {
+	return exports.default.fetch("http://localhost/mcp", {
 		method: "POST",
 		headers: {
 			// Real clients send Host automatically; this direct call has to set it.
@@ -31,7 +39,7 @@ async function send(method: string, params: Record<string, unknown>, toolName?: 
 			Accept: "application/json, text/event-stream",
 			"MCP-Protocol-Version": PROTOCOL_VERSION,
 			"Mcp-Method": method,
-			...(toolName ? { "Mcp-Name": toolName } : {}),
+			...(targetName ? { "Mcp-Name": targetName } : {}),
 		},
 		body: JSON.stringify({
 			jsonrpc: "2.0",
@@ -47,7 +55,88 @@ async function send(method: string, params: Record<string, unknown>, toolName?: 
 			},
 		}),
 	});
+}
+
+async function send(method: string, params: Record<string, unknown>, targetName?: string) {
+	const response = await post(method, params, targetName);
 	return (await response.json()) as Reply;
+}
+
+function readResource(uri: string) {
+	return send("resources/read", { uri }, uri);
+}
+
+// Calls the Worker's own fetch, so that everything runs in the test's context.
+// Only the notification test needs this. The test runtime turns off the help that
+// Workers give when one request writes to another request's stream, so there the
+// stream and the tool calls must share one context. Two separate requests were
+// checked with curl against npm run dev.
+function fetchDirectly(method: string, params: Record<string, unknown>, targetName?: string) {
+	const request = new Request<unknown, IncomingRequestCfProperties>("http://localhost/mcp", {
+		method: "POST",
+		headers: {
+			Host: "localhost",
+			"Content-Type": "application/json",
+			Accept: "application/json, text/event-stream",
+			"MCP-Protocol-Version": PROTOCOL_VERSION,
+			"Mcp-Method": method,
+			...(targetName ? { "Mcp-Name": targetName } : {}),
+		},
+		body: JSON.stringify({
+			jsonrpc: "2.0",
+			id: 1,
+			method,
+			params: {
+				...params,
+				_meta: {
+					"io.modelcontextprotocol/protocolVersion": PROTOCOL_VERSION,
+					"io.modelcontextprotocol/clientInfo": { name: "notes-test", version: "1.0.0" },
+					"io.modelcontextprotocol/clientCapabilities": {},
+				},
+			},
+		}),
+	});
+	return worker.fetch(request, env, createExecutionContext());
+}
+
+async function callToolDirectly(name: string, args: Record<string, unknown>) {
+	const response = await fetchDirectly("tools/call", { name, arguments: args }, name);
+	const reply = (await response.json()) as Reply;
+	return {
+		failed: reply.error !== undefined || reply.result?.isError === true,
+		text: reply.result?.content?.[0]?.text ?? reply.error?.message ?? "",
+	};
+}
+
+// Opens a stream that waits for changes, and collects the name of each message.
+async function listenForChanges() {
+	const response = await fetchDirectly("subscriptions/listen", {
+		notifications: { resourcesListChanged: true },
+	});
+	if (!response.body) throw new Error("The stream has no body");
+	const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+	const methods: string[] = [];
+	const finished = (async () => {
+		let buffer = "";
+		while (true) {
+			const { done, value } = await reader.read();
+			if (done) return;
+			buffer += value;
+			const frames = buffer.split("\n\n");
+			buffer = frames.pop() ?? "";
+			for (const frame of frames) {
+				const data = frame.split("\n").find((line) => line.startsWith("data: "));
+				if (data) methods.push((JSON.parse(data.slice(6)) as { method: string }).method);
+			}
+		}
+	})();
+	return {
+		methods,
+		close: async () => {
+			await reader.cancel();
+			await finished;
+		},
+	};
 }
 
 async function callTool(name: string, args: Record<string, unknown>) {
@@ -410,4 +499,162 @@ it("keeps the longest list summary within KV's 1,024 bytes of metadata", async (
 	const { metadata } = await env.NOTES.getWithMetadata(`note:${idFrom(created.text)}`);
 	expect(metadata).toMatchObject({ tag: "s".repeat(30), follow_up_date: "2027-01-01" });
 	expect(new TextEncoder().encode(JSON.stringify(metadata)).length).toBeLessThanOrEqual(1024);
+});
+
+it("gives a note as plain text, without storage details", async () => {
+	const created = await callTool("create_note", {
+		customer: "Maple Harbor Foods",
+		contact_name: "Lina",
+		follow_up_date: "2027-01-08",
+		tag: "price-request",
+		text: "Wants the new price list before Friday.",
+	});
+	const id = idFrom(created.text);
+	const uri = `note://${id}`;
+
+	const { result } = await readResource(uri);
+	// Runtimes differ in the comma after the weekday, so the test takes it out.
+	const text = [
+		"Customer: Maple Harbor Foods",
+		"Contact: Lina",
+		"Follow up: Friday 8 January 2027",
+		"Tag: price-request",
+		"Note: Wants the new price list before Friday.",
+	].join("\n");
+	expect(result?.contents).toEqual([{ uri, mimeType: "text/plain", text: expect.any(String) }]);
+	const given = result?.contents?.[0]?.text ?? "";
+	expect(given.replace("Friday,", "Friday")).toBe(text);
+	expect(given).not.toContain(id);
+	expect(given).not.toContain("note:");
+	expect(result).toMatchObject({ cacheScope: "private", ttlMs: 0 });
+
+	const templates = await send("resources/templates/list", {});
+	expect(templates.result?.resourceTemplates).toMatchObject([{ uriTemplate: "note://{id}" }]);
+});
+
+it("leaves out of the resource what the note doesn't have", async () => {
+	const created = await callTool("create_note", {
+		customer: "Quiet Brook Bakery",
+		text: "Happy with the last order.",
+	});
+	const { result } = await readResource(`note://${idFrom(created.text)}`);
+	expect(result?.contents?.[0]?.text).toBe(
+		"Customer: Quiet Brook Bakery\nNote: Happy with the last order.",
+	);
+});
+
+it("says what to do next when a resource address has no note", async () => {
+	const created = await callTool("create_note", { customer: "Gone Tomorrow Ltd", text: "Delete me" });
+	const deletedId = idFrom(created.text);
+	expect((await readResource(`note://${deletedId}`)).error).toBeUndefined();
+	await callTool("delete_note", { id: deletedId });
+
+	for (const id of [crypto.randomUUID(), deletedId, "maple-harbor"]) {
+		const { error, result } = await readResource(`note://${id}`);
+		expect(result, id).toBeUndefined();
+		expect(error?.code, id).toBe(-32602);
+		expect(error?.message).toContain(`No note has the address note://${id}`);
+		expect(error?.message).toContain("use the list_notes tool");
+	}
+});
+
+it("lists the newest 50 notes as resources, with their customers", async () => {
+	const wait = () => new Promise((resolve) => setTimeout(resolve, 5));
+	const create = async (customer: string) => {
+		const created = await callTool("create_note", { customer, text: "Hello", tag: "crowded" });
+		return `note://${idFrom(created.text)}`;
+	};
+	const oldest = await create("Oldest Shelf Shop");
+	await wait();
+	await Promise.all(Array.from({ length: 50 }, (_, i) => create(`Shelf Shop ${i + 1}`)));
+	await wait();
+	const newest = await create("Newest Shelf Shop");
+
+	const { result } = await send("resources/list", {});
+	const resources = result?.resources ?? [];
+	expect(resources).toHaveLength(50);
+	expect(resources[0]).toMatchObject({
+		uri: newest,
+		name: "Newest Shelf Shop: Hello",
+		title: "Newest Shelf Shop: Hello",
+		description: "Tag: crowded",
+		mimeType: "text/plain",
+	});
+	for (const resource of resources.slice(1)) expect(resource.name).toMatch(/^Shelf Shop \d+: Hello$/);
+	expect(result).toMatchObject({ cacheScope: "private", ttlMs: 0 });
+
+	expect(resources.map((resource) => resource.uri)).not.toContain(oldest);
+	expect((await readResource(oldest)).result?.contents?.[0]?.text).toContain("Oldest Shelf Shop");
+});
+
+it("hides a storage failure's details in resources too", async () => {
+	const failure = new Error("secret internal detail");
+	vi.spyOn(env.NOTES, "get").mockRejectedValue(failure);
+	vi.spyOn(env.NOTES, "list").mockRejectedValue(failure);
+	const log = vi.spyOn(console, "error").mockImplementation(() => {});
+
+	const replies = [
+		await send("resources/list", {}),
+		await readResource(`note://${crypto.randomUUID()}`),
+	];
+	for (const { error } of replies) {
+		expect(error?.code).toBe(-32603);
+		expect(error?.message).toContain("Try again in a moment");
+		expect(error?.message).not.toContain("secret");
+	}
+	expect(log).toHaveBeenCalledTimes(2);
+});
+
+it("announces a changed list after a successful create or delete only", async () => {
+	const customer = "Signal Hill Stores";
+	const existing = await callToolDirectly("create_note", { customer, text: "Keep me" });
+	const acknowledged = "notifications/subscriptions/acknowledged";
+	const changed = "notifications/resources/list_changed";
+
+	const stream = await listenForChanges();
+	// Waits a little first, in case a message arrives late.
+	const expectStillOnly = async (...methods: string[]) => {
+		await new Promise((resolve) => setTimeout(resolve, 200));
+		expect(stream.methods).toEqual(methods);
+	};
+	try {
+		await vi.waitFor(() => expect(stream.methods).toEqual([acknowledged]));
+		vi.spyOn(console, "error").mockImplementation(() => {});
+
+		// None of these four changes a note, so none may send a notification.
+		const badTag = await callToolDirectly("create_note", { customer, text: "Hi", tag: "late!" });
+		expect(badTag.failed).toBe(true);
+		expect(badTag.text).toContain("tag must be one short label");
+		await expectStillOnly(acknowledged);
+
+		const unknownId = await callToolDirectly("delete_note", { id: crypto.randomUUID() });
+		expect(unknownId.failed).toBe(true);
+		expect(unknownId.text).toContain("nothing was deleted");
+		await expectStillOnly(acknowledged);
+
+		vi.spyOn(env.NOTES, "put").mockRejectedValueOnce(new Error("no save"));
+		const notSaved = await callToolDirectly("create_note", { customer, text: "Not saved" });
+		expect(notSaved.failed).toBe(true);
+		expect(notSaved.text).toContain("did not confirm the save");
+		await expectStillOnly(acknowledged);
+
+		vi.spyOn(env.NOTES, "delete").mockRejectedValueOnce(new Error("no delete"));
+		const notDeleted = await callToolDirectly("delete_note", { id: idFrom(existing.text) });
+		expect(notDeleted.failed).toBe(true);
+		expect(notDeleted.text).toContain("may not have been deleted");
+		await expectStillOnly(acknowledged);
+
+		// Each of these two changes the list, so each sends exactly one.
+		const created = await callToolDirectly("create_note", { customer, text: "Saved" });
+		expect(created.failed).toBe(false);
+		await vi.waitFor(() => expect(stream.methods).toEqual([acknowledged, changed]));
+		await expectStillOnly(acknowledged, changed);
+
+		const deleted = await callToolDirectly("delete_note", { id: idFrom(created.text) });
+		expect(deleted.failed).toBe(false);
+		await vi.waitFor(() => expect(stream.methods).toEqual([acknowledged, changed, changed]));
+		await expectStillOnly(acknowledged, changed, changed);
+	} finally {
+		await stream.close();
+	}
 });
