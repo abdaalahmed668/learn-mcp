@@ -21,6 +21,8 @@ type Reply = {
 		resources?: { uri: string; name: string; title?: string; description?: string }[];
 		resourceTemplates?: { uriTemplate: string }[];
 		contents?: { uri: string; mimeType?: string; text: string }[];
+		prompts?: { name: string; arguments?: { name: string; required?: boolean }[] }[];
+		messages?: { role: string; content: { type: string; text: string } }[];
 		cacheScope?: string;
 		ttlMs?: number;
 	};
@@ -657,4 +659,68 @@ it("announces a changed list after a successful create or delete only", async ()
 	} finally {
 		await stream.close();
 	}
+});
+
+// Gets the prompt as an app would after the person picks it.
+function getSummaryPrompt(args?: { tag?: string }) {
+	const params = { name: "summarize_notes", ...(args ? { arguments: args } : {}) };
+	return send("prompts/get", params, "summarize_notes");
+}
+
+it("offers the summarize_notes prompt with an optional tag", async () => {
+	const { result } = await send("prompts/list", {});
+	expect(result?.prompts).toHaveLength(1);
+	expect(result?.prompts?.[0]).toMatchObject({
+		name: "summarize_notes",
+		arguments: [{ name: "tag", required: false }],
+	});
+});
+
+it("asks for all notes when the prompt gets no tag or a blank one", async () => {
+	for (const args of [undefined, {}, { tag: "" }, { tag: "   " }]) {
+		const { result } = await getSummaryPrompt(args);
+		expect(result?.messages).toHaveLength(1);
+		expect(result?.messages?.[0]?.role).toBe("user");
+		const text = result?.messages?.[0]?.content.text;
+		expect(text).toContain("Call list_notes with limit 50.");
+		expect(text).toContain("get_note");
+		expect(text).toContain("answer only: No notes in the last 7 days.");
+		expect(text).not.toContain("with the tag");
+	}
+});
+
+it("puts the cleaned tag in the prompt's search and in its empty answer", async () => {
+	const { result } = await getSummaryPrompt({ tag: "  Late Delivery " });
+	const text = result?.messages?.[0]?.content.text;
+	expect(text).toContain('Call list_notes with tag "late-delivery" and limit 50.');
+	expect(text).toContain(
+		'answer only: No notes with the tag "late-delivery" in the last 7 days.',
+	);
+});
+
+it("refuses a bad tag in the prompt", async () => {
+	const { error, result } = await getSummaryPrompt({ tag: "late!" });
+	expect(result).toBeUndefined();
+	expect(error?.code).toBe(-32602);
+	expect(error?.message).toContain("tag must be one label of 1 to 30 characters");
+	expect(error?.message).toContain("Leave it out to summarise notes with any tag or none");
+});
+
+it("gives the prompt exactly 7 days and changes no notes", async () => {
+	const countNotes = async () => (await callTool("list_notes", {})).data?.total;
+	const totalBefore = await countNotes();
+
+	const before = Date.now();
+	const { result } = await getSummaryPrompt();
+	const after = Date.now();
+
+	const text = result?.messages?.[0]?.content.text ?? "";
+	const since = text.match(/created at or after (\S+Z)\./)?.[1] ?? "";
+	const requested = Date.parse(since) + 7 * 24 * 60 * 60 * 1000;
+	expect(requested).toBeGreaterThanOrEqual(before);
+	expect(requested).toBeLessThanOrEqual(after);
+	expect(text).toContain(`Today is ${new Date(requested).toISOString().slice(0, 10)} (UTC)`);
+
+	expect(totalBefore).toEqual(expect.any(Number));
+	expect(await countNotes()).toBe(totalBefore);
 });

@@ -1,4 +1,5 @@
 import { McpServer } from "@modelcontextprotocol/server";
+import { registerSummarizeNotes } from "./prompts/summarize-notes.ts";
 import { registerNoteResources } from "./resources/notes.ts";
 import { registerCreateNote } from "./tools/create-note.ts";
 import { registerDeleteNote } from "./tools/delete-note.ts";
@@ -27,6 +28,7 @@ export function createServer(onNotesChanged: () => void): McpServer {
 	registerCreateNote(server, onNotesChanged);
 	registerDeleteNote(server, onNotesChanged);
 	registerNoteResources(server);
+	registerSummarizeNotes(server);
 
 	return server;
 }
